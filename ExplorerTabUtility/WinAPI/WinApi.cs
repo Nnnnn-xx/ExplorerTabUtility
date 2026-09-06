@@ -3,6 +3,7 @@
 
 using System;
 using System.Text;
+using System.Threading;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -18,13 +19,22 @@ public static class WinApi
     public const int WM_COMMAND = 0x111; // Send a command
 
     public const int SW_SHOWNOACTIVATE = 4; // Show window but not activated
+    public const int SW_RESTORE = 9; // Activate and display the window at its restored size/position
 
     public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_HIDEWINDOW = 0x0080;
+
+    public const nint HWND_TOPMOST = -1; // Place the window above all non-topmost windows
+    public const nint HWND_NOTOPMOST = -2; // Place the window below all topmost windows
+
+    // GetSystemMetrics indices of the double-click rectangle used by Windows' double-click detection.
+    public const int SM_CXDOUBLECLK = 36; // Width of the rectangle around the first click
+    public const int SM_CYDOUBLECLK = 37; // Height of the rectangle around the first click
 
     public const int GWL_EXSTYLE = -20; // Extended window style.
     public const int WS_EX_LAYERED = 0x80000; // Layered window.
@@ -70,7 +80,16 @@ public static class WinApi
     public static extern bool IsWindow(nint hWnd);
 
     [DllImport("user32.dll")]
+    public static extern bool BringWindowToTop(nint hWnd);
+
+    [DllImport("user32.dll")]
     public static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDoubleClickTime();
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetForegroundWindow(nint hWnd);
@@ -153,6 +172,51 @@ public static class WinApi
         Helper.BypassWinForegroundRestrictions();
 
         SetForegroundWindow(window);
+    }
+
+    /// <summary>
+    /// Brings the specified window to the foreground and keeps trying until it actually IS the
+    /// foreground window (or the timeout elapses). Windows' foreground-lock restrictions can make a
+    /// single SetForegroundWindow call silently fail, so every attempt is verified against
+    /// GetForegroundWindow and escalated through stronger techniques.
+    /// </summary>
+    /// <param name="window">The handle to the window that should become the foreground window.</param>
+    /// <param name="timeoutMs">How long to keep retrying (best effort).</param>
+    public static void EnsureWindowForeground(nint window, int timeoutMs = 2_000)
+    {
+        if (window == 0 || !IsWindow(window)) return;
+
+        var start = Environment.TickCount;
+        do
+        {
+            if (IsWindow(window))
+            {
+                // If minimized, restore it without activating; SetForegroundWindow activates it next.
+                if (IsIconic(window))
+                    ShowWindow(window, SW_RESTORE);
+
+                Helper.BypassWinForegroundRestrictions();
+
+                SetForegroundWindow(window);
+                if (GetForegroundWindow() == window) return;
+
+                // Escalation 1: bring the window to the top of the Z order.
+                BringWindowToTop(window);
+                SetForegroundWindow(window);
+                if (GetForegroundWindow() == window) return;
+
+                // Escalation 2: briefly force the window topmost, then drop it back to normal,
+                // which often re-activates a window that otherwise refuses SetForegroundWindow.
+                SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE);
+                SetForegroundWindow(window);
+                if (GetForegroundWindow() == window) return;
+            }
+
+            Thread.Sleep(80);
+        } while (Environment.TickCount - start < timeoutMs);
     }
 
     public static string GetWindowClassName(nint hWnd, int maxClassNameLength = 254)
