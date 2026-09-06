@@ -106,7 +106,7 @@ public class ExplorerWatcher : IHook
             return;
         }
 
-        await OpenTabNavigateWithSelection(windowToOpen, windowHandle, duplicate, true);
+        await OpenTabAndFinishAsync(windowToOpen, windowHandle, duplicate, forceTabReuse: true);
     }
     
     public nint SearchForTab(string targetPath)
@@ -187,7 +187,7 @@ public class ExplorerWatcher : IHook
         WinApi.PostMessage(tabHandle, WinApi.WM_COMMAND, 0xA21B, 0);
 
         if (bringToFront)
-            WinApi.RestoreWindowToForeground(windowHandle);
+            WinApi.EnsureWindowForeground(windowHandle);
     }
     public async Task Open(string? location, bool asTab, nint windowHandle, int delay = 0)
     {
@@ -234,7 +234,53 @@ public class ExplorerWatcher : IHook
     }
     public void OpenNewTab(nint windowHandle, string location)
     {
-        _ = OpenTabNavigateWithSelection(new WindowRecord(location, windowHandle), windowHandle);
+        _ = OpenTabAndFinishAsync(new WindowRecord(location, windowHandle), windowHandle);
+    }
+
+    /// <summary>
+    /// Opens a tab (or reuses an existing one) and, on success, finishes the open by bringing the
+    /// containing window to the foreground and making sure the freshly opened tab is the current one.
+    /// </summary>
+    private async Task OpenTabAndFinishAsync(WindowRecord windowToOpen, nint windowHandle = 0, bool isDuplicate = false, bool forceTabReuse = false)
+    {
+        var (ok, window, tab) = await OpenTabNavigateWithSelection(windowToOpen, windowHandle, isDuplicate, forceTabReuse);
+        if (ok)
+            await FinishActivation(window, tab);
+    }
+
+    /// <summary>
+    /// Final activation step after an open finished: brings the result window to the foreground and
+    /// ensures <paramref name="tab"/> is the current (active) tab of that window. Must run only after
+    /// every temporary window involved in the open has been closed, so nothing can steal the focus
+    /// afterwards. Safe to call repeatedly; each step verifies its effect.
+    /// </summary>
+    private async Task FinishActivation(nint window, nint tab)
+    {
+        if (window == 0 || !WinApi.IsWindow(window) || !Helper.IsFileExplorerWindow(window))
+            return;
+
+        WinApi.EnsureWindowForeground(window);
+
+        await EnsureTabActive(window, tab);
+
+        // Selecting a tab hands activation back to Explorer internals; re-assert the foreground.
+        WinApi.EnsureWindowForeground(window, 1_000);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="tab"/> the current tab of <paramref name="window"/> if it is not already.
+    /// </summary>
+    private async Task EnsureTabActive(nint window, nint tab)
+    {
+        if (window == 0 || tab == 0 || !WinApi.IsWindow(tab)) return;
+
+        var tabs = Helper.GetAllExplorerTabs(window).ToArray();
+        if (tabs.Length == 0 || !tabs.Contains(tab)) return;
+
+        // The current tab is the first one in the Z order.
+        if (tabs[0] == tab) return;
+
+        await SelectTabByHandle(window, tab);
     }
     public async Task DuplicateActiveTab(nint windowHandle, bool asTab)
     {
@@ -254,7 +300,7 @@ public class ExplorerWatcher : IHook
             return;
         }
 
-        await OpenTabNavigateWithSelection(windowRecord, windowHandle, isDuplicate: true);
+        await OpenTabAndFinishAsync(windowRecord, windowHandle, isDuplicate: true);
     }
     public async Task ReopenClosedTab(bool asTab, nint windowHandle = 0)
     {
@@ -273,7 +319,7 @@ public class ExplorerWatcher : IHook
             return;
         }
 
-        await OpenTabNavigateWithSelection(closedWindow, windowHandle);
+        await OpenTabAndFinishAsync(closedWindow, windowHandle);
     }
     public async Task DetachCurrentTab(nint windowHandle)
     {
@@ -441,13 +487,17 @@ public class ExplorerWatcher : IHook
             {
                 showAgain = false;
 
-                var converted = await OpenTabNavigateWithSelection(
+                var (converted, resultWindow, resultTab) = await OpenTabNavigateWithSelection(
                     new WindowRecord(location, hWnd, GetSelectedItems(window)), mainWindow);
 
                 if (converted)
                 {
                     try { window.Quit(); } catch { /* already closing */ }
                     RemoveWindowAndUnhookEvents(window, windowInfo);
+
+                    // The temporary window is gone now; finish by focusing the host window and
+                    // making the freshly opened tab the current one.
+                    await FinishActivation(resultWindow, resultTab);
                     return;
                 }
 
@@ -477,6 +527,10 @@ public class ExplorerWatcher : IHook
 
                 if (!SettingsManager.HaveThemeIssue)
                     Helper.UpdateWindowLayered(hWnd, remove: true);
+
+                // The window stays open (conversion failed or it was never converted): make sure it
+                // is actually visible to the user instead of lingering in the background.
+                WinApi.EnsureWindowForeground(hWnd);
 
                 // OnWindowShown might fire after ShellWindowRegistered and hide it again, keep the cache, wait a bit, then remove it.
                 _ = Task.Delay(3000).ContinueWith(t => Helper.HiddenWindows.TryRemove(hWnd, out _), TaskScheduler.Default);
@@ -568,10 +622,10 @@ public class ExplorerWatcher : IHook
             
             if (result != MessageBoxResult.Yes) continue;
             
-            _ = OpenTabNavigateWithSelection(record);
+            _ = OpenTabAndFinishAsync(record);
         }
     }
-    private async Task OpenNewWindowWithSelection(WindowRecord windowToOpen, bool duplicate = true, bool lockToOpenWindows = true)
+    private async Task<nint> OpenNewWindowWithSelection(WindowRecord windowToOpen, bool duplicate = true, bool lockToOpenWindows = true)
     {
         if (lockToOpenWindows)
             await _toOpenWindowsLock.WaitAsync();
@@ -583,9 +637,8 @@ public class ExplorerWatcher : IHook
 
             var hasSelection = windowToOpen.SelectedItems?.Length > 0;
 
-            nint[]? currentWindows = null;
-            if (hasSelection)
-                currentWindows = Helper.GetAllExplorerWindows().ToArray();
+            // Snapshot the existing windows so the upcoming one can be attributed.
+            var currentWindows = Helper.GetAllExplorerWindows().ToArray();
 
             Helper.BypassWinForegroundRestrictions();
 
@@ -605,15 +658,27 @@ public class ExplorerWatcher : IHook
                 }
             });
 
-            if (!hasSelection) return;
+            // When no Explorer window existed before the call, the OS activates the new window itself.
+            if (currentWindows.Length == 0 && !hasSelection)
+                return 0;
 
-            var newWindowHandle = await Helper.ListenForNewExplorerWindowAsync(currentWindows ?? []);
-            if (newWindowHandle == 0) return;
+            var newWindowHandle = await Helper.ListenForNewExplorerWindowAsync(currentWindows);
+            if (newWindowHandle == 0) return 0;
 
-            var window = _windowEntryDict.Keys.FirstOrDefault(w => w.HWND == newWindowHandle);
-            if (window == null) return;
+            if (hasSelection)
+            {
+                var window = _windowEntryDict.Keys.FirstOrDefault(w => w.HWND == newWindowHandle);
+                if (window != null)
+                    SelectItems(window, windowToOpen.SelectedItems);
+            }
 
-            SelectItems(window, windowToOpen.SelectedItems);
+            // The window may already have been hidden for window-to-tab conversion (and will be
+            // closed by it); in that case the conversion flow owns the foreground. Only bring a
+            // surviving window to the foreground here.
+            if (WinApi.IsWindow(newWindowHandle) && !Helper.HiddenWindows.ContainsKey(newWindowHandle))
+                WinApi.EnsureWindowForeground(newWindowHandle);
+
+            return newWindowHandle;
         }
         finally
         {
@@ -621,7 +686,7 @@ public class ExplorerWatcher : IHook
                 _toOpenWindowsLock.Release();
         }
     }
-    private async Task<bool> OpenTabNavigateWithSelection(WindowRecord windowToOpen, nint windowHandle = 0, bool isDuplicate = false, bool forceTabReuse = false)
+    private async Task<(bool Ok, nint Window, nint Tab)> OpenTabNavigateWithSelection(WindowRecord windowToOpen, nint windowHandle = 0, bool isDuplicate = false, bool forceTabReuse = false)
     {
         await _toOpenWindowsLock.WaitAsync();
         try
@@ -638,7 +703,7 @@ public class ExplorerWatcher : IHook
                     {
                         await SelectTabByHandle(windowHandle, existingTab);
                         WinApi.RestoreWindowToForeground(windowHandle);
-                        return true;
+                        return (true, windowHandle, existingTab);
                     }
                 }
             }
@@ -653,10 +718,10 @@ public class ExplorerWatcher : IHook
                 // No valid target: open as a separate window only when caller did not already create one
                 if (!Helper.IsFileExplorerWindow(windowToOpen.Handle))
                 {
-                    await OpenNewWindowWithSelection(windowToOpen, lockToOpenWindows: false);
-                    return true;
+                    var newWindow = await OpenNewWindowWithSelection(windowToOpen, lockToOpenWindows: false);
+                    return (newWindow != 0, newWindow, 0);
                 }
-                return false;
+                return (false, 0, 0);
             }
 
             // Store the current tabs
@@ -667,11 +732,11 @@ public class ExplorerWatcher : IHook
 
             // Wait for the new tab
             var newTabHandle = await Helper.ListenForNewExplorerTabAsync(mainWindowHWnd, currentTabs, 2_000);
-            if (newTabHandle == 0) return false;
+            if (newTabHandle == 0) return (false, 0, 0);
 
             // Get the window object
             var window = await Helper.DoUntilNotDefaultAsync(() => GetWindowByTabHandle(newTabHandle), 2_000, 50);
-            if (window == null) return false;
+            if (window == null) return (false, 0, 0);
 
             var tcs = new TaskCompletionSource<bool>();
             DWebBrowserEvents2_NavigateComplete2EventHandler navigateHandler = null!;
@@ -697,11 +762,12 @@ public class ExplorerWatcher : IHook
 
             var timeoutTask = Task.Delay(5000);
             var completed = await Task.WhenAny(tcs.Task, timeoutTask);
-            return completed == tcs.Task && tcs.Task.Result;
+            var success = completed == tcs.Task && tcs.Task.Result;
+            return (success, success ? mainWindowHWnd : 0, success ? newTabHandle : 0);
         }
         catch
         {
-            return false;
+            return (false, 0, 0);
         }
         finally
         {
