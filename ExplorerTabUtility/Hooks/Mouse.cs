@@ -5,6 +5,7 @@ using System.Drawing;
 using H.Hooks;
 using ExplorerTabUtility.Models;
 using ExplorerTabUtility.Helpers;
+using ExplorerTabUtility.WinAPI;
 
 namespace ExplorerTabUtility.Hooks;
 
@@ -12,6 +13,7 @@ public sealed class Mouse : IHook
 {
     private int _lastClickTime;
     private Key _lastClickKey;
+    private Point _lastClickPosition;
     private readonly LowLevelMouseHook _lowLevelMouseHook;
     private readonly IReadOnlyCollection<HotKeyProfile> _hotkeyProfiles;
     public bool IsHookActive => _lowLevelMouseHook.IsStarted;
@@ -32,7 +34,7 @@ public sealed class Mouse : IHook
         var handler = OnHotKeyProfileTriggered;
         if (handler == null) return;
 
-        var isDoubleClick = IsDoubleClick(e.CurrentKey);
+        var isDoubleClick = IsDoubleClick(e.CurrentKey, e.Position);
 
         bool? isFileExplorerForeground = null;
         nint handle = 0;
@@ -75,21 +77,39 @@ public sealed class Mouse : IHook
         }
     }
 
-    private bool IsDoubleClick(Key currentKey)
+    private bool IsDoubleClick(Key currentKey, Point currentPosition)
     {
         var now = Environment.TickCount;
-        if (now - _lastClickTime < 500 && _lastClickKey == currentKey)
+
+        // Windows double-click standard: the same button must be pressed again within the system
+        // double-click time (GetDoubleClickTime, which follows the user's mouse settings) AND inside
+        // the system double-click rectangle around the first click. Two deliberate single clicks -
+        // slower than the system speed or aimed at different spots - must never merge into one.
+        if (_lastClickKey == currentKey
+            && now - _lastClickTime < (int)WinApi.GetDoubleClickTime()
+            && IsWithinDoubleClickRect(_lastClickPosition, currentPosition))
         {
             // Consume this match: a fast triple-click (or OS bounce) must not re-fire -
             // the next same-key click starts a fresh double-click candidate.
             _lastClickTime = 0;
             _lastClickKey = Key.None;
+            _lastClickPosition = default;
             return true;
         }
 
         _lastClickTime = now;
         _lastClickKey = currentKey;
+        _lastClickPosition = currentPosition;
         return false;
+    }
+
+    private static bool IsWithinDoubleClickRect(Point first, Point second)
+    {
+        // The rectangle is centered on the first click, sized by the system metrics.
+        var maxDx = WinApi.GetSystemMetrics(WinApi.SM_CXDOUBLECLK) / 2;
+        var maxDy = WinApi.GetSystemMetrics(WinApi.SM_CYDOUBLECLK) / 2;
+        return Math.Abs(second.X - first.X) <= maxDx
+            && Math.Abs(second.Y - first.Y) <= maxDy;
     }
 
     public void Dispose()
