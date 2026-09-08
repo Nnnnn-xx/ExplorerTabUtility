@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -16,6 +16,7 @@ internal static class UpdateManager
         AutoUpdater.FlattenRootFolder = true;
         AutoUpdater.Icon = Helper.GetIcon()!.ToBitmap();
         AutoUpdater.ChangelogViewerProvider = new MarkdownViewerProvider();
+        AutoUpdater.InstallationArgs = "/SILENT";          // Inno Setup silent install
 
         AutoUpdater.ParseUpdateInfoEvent += ParseUpdateInfo;
     }
@@ -34,7 +35,7 @@ internal static class UpdateManager
                 CurrentVersion = jsonNode["tag_name"]!.GetValue<string>().TrimStart('v'),
                 ChangelogText = jsonNode["body"]!.GetValue<string>(),
                 ChangelogURL = jsonNode["html_url"]!.GetValue<string>(),
-                DownloadURL = FindMatchingUpdateAssetUrl(jsonNode)
+                DownloadURL = FindSetupExeUrl(jsonNode)
             };
         }
         catch (Exception ex)
@@ -43,28 +44,14 @@ internal static class UpdateManager
         }
     }
 
-    private static string? FindMatchingUpdateAssetUrl(JsonNode jsonNode)
+    // Look for the universal Setup.exe installer (contains all architectures).
+    private static string? FindSetupExeUrl(JsonNode jsonNode)
     {
-        var currentRuntime = Environment.Version.Major > 5 ? $"Net{Environment.Version.Major}" : "NetFW";
-        var currentArch = RuntimeInformation.ProcessArchitecture switch
-        {
-            Architecture.X86 => "x86",
-            Architecture.Arm64 => "arm64",
-            _ => "x64"
-        };
-
         var assets = jsonNode["assets"]!.AsArray();
         foreach (var asset in assets)
         {
-            var assetName = asset!["name"]!.GetValue<string>();
-            var split = assetName.Split('_');
-            if (split.Length < 4)
-                continue;
-
-            var arch = split[2].Split('.')[0];
-            var runtime = split[3].Replace(".zip", "");
-
-            if (runtime.StartsWith(currentRuntime) && arch == currentArch)
+            var name = asset!["name"]!.GetValue<string>();
+            if (name.EndsWith("_Setup.exe", StringComparison.OrdinalIgnoreCase))
                 return asset["browser_download_url"]!.GetValue<string>();
         }
 
