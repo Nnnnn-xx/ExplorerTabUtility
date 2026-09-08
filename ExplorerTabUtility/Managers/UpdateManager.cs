@@ -16,7 +16,6 @@ internal static class UpdateManager
         AutoUpdater.FlattenRootFolder = true;
         AutoUpdater.Icon = Helper.GetIcon()!.ToBitmap();
         AutoUpdater.ChangelogViewerProvider = new MarkdownViewerProvider();
-        AutoUpdater.InstallationArgs = "/SILENT";          // Inno Setup silent install
 
         AutoUpdater.ParseUpdateInfoEvent += ParseUpdateInfo;
     }
